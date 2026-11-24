@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.4
+
+- Protect items from saved equipment sets in Loot Review and junk sales, including when the bag slot reports no set.
+
 ## 2.3.3
 
 - Match the game's merchant clicks in the Sintezza catalogue. Right-click buys one batch, left-click picks it up, and the game's Split Stack shortcut opens the Sintezza quantity dialog.

@@ -189,7 +189,7 @@ local events = CreateFrame("Frame")
 for event in pairs(purchaseUpdateEvents) do events:RegisterEvent(event) end
 for _, event in ipairs({ "PLAYER_LOGIN", "MERCHANT_SHOW", "MERCHANT_CLOSED",
     "GET_ITEM_INFO_RECEIVED", "MERCHANT_FILTER_ITEM_UPDATE", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED",
-    "CURSOR_CHANGED", "UPDATE_INVENTORY_DURABILITY",
+    "CURSOR_CHANGED", "UPDATE_INVENTORY_DURABILITY", "EQUIPMENT_SETS_CHANGED",
     "GUILDBANK_UPDATE_MONEY", "GUILDBANK_UPDATE_WITHDRAWMONEY" }) do
     events:RegisterEvent(event)
 end
@@ -300,6 +300,8 @@ events:SetScript("OnEvent", function(_, event, itemID, loaded)
         E:QueueMerchantRefresh(loaded)
     elseif event == "BAG_UPDATE_DELAYED" then
         QueueToolScan()
+        E:QueueMerchantRefresh(true)
+    elseif event == "EQUIPMENT_SETS_CHANGED" then
         E:QueueMerchantRefresh(true)
     else
         E:QueueMerchantRefresh()

@@ -36,7 +36,32 @@ function vendor:SelectNativeBuyTab()
     end
 end
 
-function vendor:GetBagItem(bag, slot)
+local function ReadEquipmentSetItems()
+    -- GetItemLocations can crash on Forever. Match saved equipment by item ID.
+    local itemsByID = { complete = false }
+    local api = C_EquipmentSet
+    if not (api and api.GetEquipmentSetIDs and api.GetItemIDs) then return itemsByID end
+    local setIDs = Public(api.GetEquipmentSetIDs(), "table")
+    if not setIDs then return itemsByID end
+    itemsByID.complete = true
+    for _, setID in pairs(setIDs) do
+        local itemIDs = Public(setID, "number") and Public(api.GetItemIDs(setID), "table")
+        if not itemIDs then
+            itemsByID.complete = false
+        else
+            for _, itemID in pairs(itemIDs) do
+                if issecretvalue and issecretvalue(itemID) then
+                    itemsByID.complete = false
+                elseif type(itemID) == "number" and itemID > 0 then
+                    itemsByID[itemID] = true
+                end
+            end
+        end
+    end
+    return itemsByID
+end
+
+function vendor:GetBagItem(bag, slot, setItems)
     local info = C_Container.GetContainerItemInfo(bag, slot)
     if not Public(info, "table") then return end
     local link = Public(info.hyperlink, "string")
@@ -52,7 +77,13 @@ function vendor:GetBagItem(bag, slot)
 
     local location = ItemLocation:CreateFromBagAndSlot(bag, slot)
     local guid = Public(C_Item.GetItemGUID(location), "string")
-    local inSet = C_Container.GetContainerItemEquipmentSetInfo(bag, slot)
+    setItems = setItems or ReadEquipmentSetItems()
+    local inSet = setItems[itemID] == true
+    if C_Container.GetContainerItemEquipmentSetInfo then
+        local slotInSet = C_Container.GetContainerItemEquipmentSetInfo(bag, slot)
+        inSet = inSet or Public(slotInSet, "boolean") == true
+    end
+    if not inSet and not setItems.complete then inSet = nil end
     equipLoc = Public(equipLoc, "string")
     price = Public(price, "number")
     local levelForItem = Public(C_Item.GetCurrentItemLevel(location), "number") or Public(level, "number")
@@ -64,7 +95,7 @@ function vendor:GetBagItem(bag, slot)
         bound = Public(info.isBound, "boolean"),
         locked = Public(info.isLocked, "boolean") ~= false,
         noValue = Public(info.hasNoValue, "boolean"),
-        equipmentSet = Public(inSet, "boolean"),
+        equipmentSet = inSet,
         classID = Public(classID, "number"), subclassID = Public(subclassID, "number"),
         bindType = Public(bindType, "number"), reagent = Public(reagent, "boolean"),
     }
@@ -72,10 +103,11 @@ end
 
 function vendor:BagItems()
     local items = {}
+    local setItems = ReadEquipmentSetItems()
     for bag = 0, NUM_BAG_SLOTS do
         local slots = Public(C_Container.GetContainerNumSlots(bag), "number") or 0
         for slot = 1, slots do
-            local item = self:GetBagItem(bag, slot)
+            local item = self:GetBagItem(bag, slot, setItems)
             if item then
                 item.key = bag .. ":" .. slot
                 items[#items + 1] = item
@@ -211,7 +243,7 @@ function vendor:CanSellItem(item, allowReagent)
         return false, Text("The vendor does not pay for this item.", "Торговец не платит за этот предмет.")
     end
     local protectedSet = self.profile.protectEquipmentSets ~= false
-        and item.equipLoc ~= "" and item.equipmentSet ~= false
+        and (item.equipmentSet == true or (item.equipLoc ~= "" and item.equipmentSet == nil))
     if item.reagent == nil then
         return false, Text("Crafting material data is unavailable.", "Данные о материале для профессий недоступны.")
     end
