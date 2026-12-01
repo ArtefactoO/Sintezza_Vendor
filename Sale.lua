@@ -163,6 +163,12 @@ function E:CapturePurchaseSales(money, buyback)
     return ReadSaleState(money)
 end
 
+function E:PurchaseBuybacksUnchanged(before, money)
+    if not before then return false end
+    local after = ReadSaleState(money)
+    return after and #before.offers == #after.offers and RetainedBuybacksMatch(before.offers, after.offers, #after.offers)
+end
+
 function E:CountItemsInMatchingSales(before, offer, afterCoins, price)
     local proceeds = afterCoins - before.money + price
     if proceeds <= 0 then return end

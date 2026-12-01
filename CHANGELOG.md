@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.0
+
+- Use Shift + right-click to buy up to 400 items at a time from the catalogue. Review the total before confirming, or use Max to fill the quantity allowed by stock, funds and bag space.
+- Continue bulk purchases when the merchant rounds the total differently from the displayed price and record the actual charge in the journal.
+
 ## 2.3.4
 
 - Protect items from saved equipment sets in Loot Review and junk sales, including when the bag slot reports no set.

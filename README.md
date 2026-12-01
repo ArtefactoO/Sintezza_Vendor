@@ -9,7 +9,7 @@ Search merchant stock and compare the proceeds from selling, auctioning, and dis
 ## Shopping and selling
 
 - Search the merchant catalogue by name in grid or list view. Use **Buyback** to recover sold items, and the arrow in the merchant window to switch to the standard WoW merchant.
-- Right-click a catalogue item to buy one batch, or left-click to pick up a batch and place it in a bag. Use the game's **Split Stack** shortcut (Shift-click by default) to choose a quantity in the Vendor window. **−** and **+** change it by one batch, and **Max** fills the largest quantity available in one transaction.
+- Right-click a catalogue item to buy one batch, or left-click to pick up a batch and place it in a bag. **Shift + right-click** opens the quantity window for up to 400 items. **−** and **+** change the quantity by one merchant batch. **Max** uses the available stock, funds and bag space. Check the total and click **Buy** once to purchase across multiple stacks.
 - **Last sale** above the balance shows the most recently sold stack. Confirm its buyback to see the next available stack in the same place.
 - Coin purchases within the configured limit start immediately. Each additional right-click queues one batch while the previous purchase settles. Vendor checks the offer again before sending it. The default limit is 100 gold. Set the limit to 0 in **Buying and selling** to confirm every purchase. Barter purchases and buybacks always ask for confirmation.
 - The footer provides a junk sale with confirmation and repair at merchants who offer it. Automatic junk sale is available in settings.

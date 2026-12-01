@@ -362,8 +362,8 @@ local function CreateCard(parent)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         if self.kind == "catalog" then
             GameTooltip:SetMerchantItem(item.index)
-            GameTooltip:AddLine(Text("Right-click to buy. Use the Split Stack shortcut to choose quantity.",
-                "ПКМ — купить. Команда «Разделить стопку» — выбрать количество."), .82, .82, .82, true)
+            GameTooltip:AddLine(Text("Right-click to buy. Shift + right-click to choose a quantity.",
+                "ПКМ — купить. Shift + ПКМ — выбрать количество."), .82, .82, .82, true)
         elseif self.kind == "buyback" then
             GameTooltip:SetBuybackItem(item.index)
         elseif item.link then
@@ -381,7 +381,9 @@ local function CreateCard(parent)
     card:SetScript("OnClick", function(self, button)
         local item = self.item
         if not item or InCombatLockdown() then return end
-        if IsModifiedClick() then
+        if self.kind == "catalog" and button == "RightButton" and IsShiftKeyDown() then
+            E:RequestPurchase(item, "quantity")
+        elseif IsModifiedClick() then
             if item.link and HandleModifiedItemClick(item.link) then return end
             if self.kind == "catalog" and IsModifiedClick("SPLITSTACK") then
                 E:RequestPurchase(item, "quantity")

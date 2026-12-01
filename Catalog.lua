@@ -2,6 +2,7 @@ local _, ns = ...
 local E, Public, Text = ns.vendor, ns.Public, ns.Text
 local COPPER_PER_GOLD = 10000
 local MAX_PURCHASE_LIMIT_GOLD = math.floor(2 ^ 53 / COPPER_PER_GOLD)
+local MAX_PURCHASE_QUANTITY = 400
 
 function ns.ParsePurchaseLimit(value)
     if type(value) == "string" then value = tonumber(value:match("^%s*(%d+)%s*$")) end
@@ -47,11 +48,12 @@ function E:GetOffer(index, buyback)
     local link = buyback and Public(GetBuybackItemLink(index), "string") or not buyback and Public(GetMerchantItemLink(index), "string")
     if not link then link = nil end
     local currencyID = Public(item.currencyID, "number")
-    local itemID, quality, itemLevel, classID
+    local itemID, quality, itemLevel, classID, reagent
     if link then
         itemID = Public(C_Item.GetItemInfoInstant(link), "number") or tonumber(link:match("|Hitem:(%d+)"))
-        local _, _, q, level, _, _, _, _, _, _, _, class = C_Item.GetItemInfo(link)
+        local _, _, q, level, _, _, _, _, _, _, _, class, _, _, _, _, isReagent = C_Item.GetItemInfo(link)
         quality, itemLevel, classID = Public(q, "number"), Public(level, "number"), Public(class, "number")
+        reagent = Public(isReagent, "boolean")
     end
     local quantity = Public(item.stackCount, "number")
     local price = Public(item.price, "number")
@@ -60,7 +62,7 @@ function E:GetOffer(index, buyback)
     local texture = Public(item.texture, "number") or Public(item.texture, "string")
     return {
         index = index, buyback = buyback, name = name, link = link, texture = texture,
-        quality = quality, itemLevel = itemLevel, itemID = itemID, currencyID = currencyID, classID = classID,
+        quality = quality, itemLevel = itemLevel, itemID = itemID, currencyID = currencyID, classID = classID, reagent = reagent,
         count = quantity, price = price, stock = Public(item.numAvailable, "number"),
         extended = extended, costs = costs,
         available = buyback or Public(item.isPurchasable, "boolean") == true,
@@ -99,18 +101,47 @@ end
 
 local function PurchaseBatchLimit(offer)
     local maxStack = GetMerchantItemMaxStack and Public(GetMerchantItemMaxStack(offer.index), "number")
-    if not maxStack or not offer.stock then return end
-    -- The API caps the number of items per transaction, and stock is counted in merchant batches.
-    local batches = math.floor(maxStack / offer.count)
-    if offer.stock >= 0 then batches = math.min(batches, offer.stock) end
-    return batches, maxStack
+    return maxStack and math.floor(maxStack / offer.count)
 end
 
-local function AffordableBatches(offer)
-    local batches, maxStack = PurchaseBatchLimit(offer)
+local function BagSpace(offer)
+    if not offer.itemID or offer.currencyID then return end
+    local stackSize = C_Item.GetItemMaxStackSizeByID and Public(C_Item.GetItemMaxStackSizeByID(offer.itemID), "number")
+    local bags = C_Container
+    if not stackSize or stackSize < 1 or not bags.GetContainerNumFreeSlots or not bags.GetContainerNumSlots then return end
+    local family = C_Item.GetItemFamily and Public(C_Item.GetItemFamily(offer.itemID), "number") or 0
+    local reagentBag = Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag
+    local room = 0
+    for bag = 0, math.max(NUM_BAG_SLOTS, reagentBag or 0) do
+        local slots = Public(bags.GetContainerNumSlots(bag), "number")
+        if not slots then return end
+        if slots > 0 then
+            local free, bagFamily = bags.GetContainerNumFreeSlots(bag)
+            free, bagFamily = Public(free, "number"), Public(bagFamily, "number")
+            if not free then return end
+            local acceptsItem = bagFamily == 0 or (bagFamily and bit.band(bagFamily, family) ~= 0)
+            if bag == reagentBag then acceptsItem = offer.reagent == true end
+            if acceptsItem then room = room + free * stackSize end
+            if stackSize > 1 then
+                for slot = 1, slots do
+                    local info = Public(bags.GetContainerItemInfo(bag, slot), "table")
+                    if info and Public(info.itemID, "number") == offer.itemID then
+                        local count = Public(info.stackCount, "number")
+                        if count then room = room + math.max(0, stackSize - count) end
+                    end
+                end
+            end
+        end
+    end
+    return room
+end
+
+local function AffordableBatches(offer, perPurchase)
     local money = Public(GetMoney(), "number")
-    if not batches or not money then return end
-    if maxStack <= 1 then return 0 end
+    if not perPurchase or perPurchase < 1 or not offer.stock or not money then return end
+    local room = BagSpace(offer)
+    local batches = math.floor(math.min(MAX_PURCHASE_QUANTITY, room or perPurchase * offer.count) / offer.count)
+    if offer.stock >= 0 then batches = math.min(batches, offer.stock) end
     if offer.price > 0 then batches = math.min(batches, math.floor(money / offer.price)) end
     for _, cost in ipairs(offer.costs or {}) do
         local amount = Balance(cost.currencyID, cost.itemID)
@@ -200,15 +231,24 @@ local function CanBuyImmediately(self, offer)
         and offer.price and offer.price <= limit * COPPER_PER_GOLD
 end
 
+local function BulkProgress(bulk)
+    return Text("Purchased %d of %d.", "Куплено %d из %d."):format(
+        (bulk.total - bulk.remaining) * bulk.offer.count, bulk.total * bulk.offer.count)
+end
+
 local Purchase
 local function ScheduleNextPurchase(self)
     local queue = self.purchaseQueue
     if not queue or queue.scheduled then return end
     queue.scheduled = true
-    C_Timer.After(0, function()
+    C_Timer.After(queue.bulk and .1 or 0, function()
         if self.purchaseQueue ~= queue then return end
         if self.interaction ~= queue.interaction then self.purchaseQueue = nil; return end
         queue.scheduled = false
+        if queue.bulk then
+            Purchase(self, queue.bulk.offer, queue.bulk.remaining, false, true)
+            return
+        end
         local offer = table.remove(queue, 1)
         if #queue == 0 then self.purchaseQueue = nil end
         if not CanBuyImmediately(self, offer) then
@@ -221,13 +261,25 @@ local function ScheduleNextPurchase(self)
 end
 
 Purchase = function(self, offer, batches, pickup, fromQueue)
+    local queue = fromQueue and self.purchaseQueue
+    local bulk = queue and queue.bulk
+    local function Refuse(reason)
+        if bulk then
+            if self.purchaseQueue == queue then
+                self.purchaseQueue = nil
+                self:QueueMerchantRefresh()
+            end
+            if bulk.remaining < bulk.total then reason = BulkProgress(bulk) .. " " .. reason end
+        end
+        return PurchaseMessage(self, reason)
+    end
     local blocker = PurchaseBlocker(self, fromQueue)
-    if blocker then return PurchaseMessage(self, blocker) end
+    if blocker then return Refuse(blocker) end
     local current = self:GetOffer(offer.index, offer.buyback)
     if not current or Signature(current) ~= Signature(offer) then
         self:InvalidateMerchantCatalogue()
         self:QueueMerchantRefresh()
-        return PurchaseMessage(self, Text("The offer changed. Check the price.", "Предложение изменилось. Проверь цену."))
+        return Refuse(Text("The offer changed. Check the price.", "Предложение изменилось. Проверь цену."))
     end
     if current.stock ~= offer.stock or current.available ~= offer.available then
         self:InvalidateMerchantCatalogue()
@@ -235,18 +287,29 @@ Purchase = function(self, offer, batches, pickup, fromQueue)
     end
     local order = PurchaseTotal(current, batches)
     local allowed, reason = self:CanBuyOffer(current, order)
-    if not allowed then return PurchaseMessage(self, reason) end
-    if batches and batches > (PurchaseBatchLimit(current) or 0) then
-        return PurchaseMessage(self, Text("That quantity is no longer available.", "Это количество больше недоступно."))
+    if not allowed then return Refuse(reason) end
+    if batches then
+        local perPurchase = PurchaseBatchLimit(current)
+        if batches > (AffordableBatches(current, perPurchase) or 0) then
+            return Refuse(Text("That quantity is no longer available.", "Это количество больше недоступно."))
+        end
+        if batches > perPurchase then
+            if not bulk then
+                bulk = { offer = offer, total = batches, remaining = batches, spent = 0 }
+                queue = { interaction = self.interaction, bulk = bulk }
+            end
+            batches = perPurchase
+            order = PurchaseTotal(current, batches)
+        end
     end
     if pickup and (MerchantFrame.extendedCost or MerchantFrame.highPrice) then
-        return PurchaseMessage(self, Text("Right-click to buy this item.", "Нажми ПКМ, чтобы купить этот товар."))
+        return Refuse(Text("Right-click to buy this item.", "Нажми ПКМ, чтобы купить этот товар."))
     end
 
     local coins = Public(GetMoney(), "number")
     local total = Balance(current.currencyID, current.itemID)
     if not coins or not total then
-        return PurchaseMessage(self, Text("Could not read the current balance.", "Не удалось получить данные о деньгах или предметах."))
+        return Refuse(Text("Could not read the current balance.", "Не удалось получить данные о деньгах или предметах."))
     end
     local name, vendorID = self:MerchantIdentity()
     local interaction = self.interaction
@@ -255,10 +318,11 @@ Purchase = function(self, offer, batches, pickup, fromQueue)
     for _, cost in ipairs(order.costs or {}) do
         local before = Balance(cost.currencyID, cost.itemID)
         if not before then
-            return PurchaseMessage(self, Text("Could not read the currency balance.", "Не удалось получить текущий остаток валюты."))
+            return Refuse(Text("Could not read the currency balance.", "Не удалось получить текущий остаток валюты."))
         end
         costs[#costs + 1] = { cost = cost, before = before }
     end
+    if bulk then self.purchaseQueue = queue end
     self.purchaseActive, self.merchantMessage = current, nil
     local ok, result
     if current.buyback then
@@ -272,7 +336,7 @@ Purchase = function(self, offer, batches, pickup, fromQueue)
     end
     if not ok or Public(result, "boolean") == false or (pickup and Public(GetCursorInfo(), "string") ~= "merchant") then
         self.purchaseActive = nil
-        return PurchaseMessage(self, Text("The game refused the purchase.", "Игра отклонила покупку."))
+        return Refuse(Text("The game refused the purchase.", "Игра отклонила покупку."))
     end
 
     local function Check(timedOut, merchantUpdated)
@@ -280,11 +344,18 @@ Purchase = function(self, offer, batches, pickup, fromQueue)
         local afterTotal = Balance(current.currencyID, current.itemID)
         local received = afterTotal and afterTotal - total
         local paid = afterCoins and coins - afterCoins
-        local verified = received and received >= order.count and paid == order.price
+        local price = order.price
+        local verified = received and received >= order.count and paid == price
         if not verified and saleState and received and paid and paid < order.price
             and (received ~= 0 or paid ~= 0 or merchantUpdated or timedOut) and self.interaction == interaction then
             local sold = self:CountItemsInMatchingSales(saleState, current, afterCoins, order.price)
             verified = sold and received + sold >= order.count
+        end
+        -- The price of one merchant batch is rounded to copper. The game can round the full charge instead.
+        if not verified and batches and batches > 1 and current.extended == false
+            and received == order.count and paid and paid > 0 and price > 0 and math.abs(paid - price) < batches
+            and self.interaction == interaction and self:PurchaseBuybacksUnchanged(saleState, afterCoins) then
+            price, verified = paid, true
         end
         if verified then
             for _, check in ipairs(costs) do
@@ -296,24 +367,42 @@ Purchase = function(self, offer, batches, pickup, fromQueue)
         if not verified and not timedOut then return end
 
         self.purchaseActive, self.purchaseCheck = nil, nil
+        local bulkPending
+        if bulk then
+            if verified then
+                bulk.remaining = bulk.remaining - batches
+                bulk.spent = bulk.spent + price
+            end
+            bulkPending = verified and bulk.remaining > 0 and self.purchaseQueue == queue
+            if not bulkPending and self.purchaseQueue == queue then self.purchaseQueue = nil end
+        end
         if verified then
-            if self.interaction == interaction then self:AccountForPurchaseSales(saleState, current, order.price) end
+            if self.interaction == interaction then self:AccountForPurchaseSales(saleState, current, price) end
             if current.stock and current.stock > 0 then self:InvalidateMerchantCatalogue() end
-            self:RecordTransaction(current.buyback and "buyback" or "buy", current, order.count, order.price, name, order.costs, vendorID)
+            self:RecordTransaction(current.buyback and "buyback" or "buy", current, order.count, price, name, order.costs, vendorID)
             self.merchantMessage = current.buyback and Text("Bought back.", "Предмет выкуплен.") or Text("Purchased.", "Покупка завершена.")
+            if bulk then self.merchantMessage = BulkProgress(bulk) end
             if current.buyback and self.interaction == interaction then
-                self:ShowTransactionAmount("buyback", current, order.count, order.price)
+                self:ShowTransactionAmount("buyback", current, order.count, price)
             end
         elseif not pickup then
-            self.merchantMessage = Text("No purchase confirmation received.", "Игра не подтвердила покупку.")
+            if batches and received == order.count then
+                self.merchantMessage = Text("Received %d. Payment could not be verified.", "Получено %d. Не удалось сверить оплату."):format(received)
+            else
+                self.merchantMessage = Text("Could not verify the purchase.", "Не удалось подтвердить покупку.")
+            end
+            if bulk and bulk.remaining < bulk.total then
+                self.merchantMessage = BulkProgress(bulk) .. " " .. self.merchantMessage
+            end
         end
         if not verified then self.purchaseQueue = nil end
         self:RefreshMerchantBalanceAndStatus()
         self:QueueMerchantRefresh()
         self:QueueManualSaleObservation()
-        if verified and not current.buyback and self.interaction == interaction then
+        if verified and not bulkPending and not current.buyback and self.interaction == interaction then
             local card = self:MarkPurchasedOffer(current)
-            self:ShowTransactionAmount("buy", current, order.count, order.price, order.costs, card)
+            local displayed = bulk and PurchaseTotal(current, bulk.total - bulk.remaining) or order
+            self:ShowTransactionAmount("buy", current, displayed.count, bulk and bulk.spent or price, displayed.costs, card)
         end
         if verified then ScheduleNextPurchase(self) end
         return true
@@ -328,7 +417,8 @@ Purchase = function(self, offer, batches, pickup, fromQueue)
 end
 
 local function SelectedBatches(dialog)
-    local batches = tonumber(dialog.amount:GetText())
+    local quantity = tonumber(dialog.amount:GetText())
+    local batches = quantity and quantity / dialog.item.count
     if batches and batches >= 1 and batches <= dialog.maxBatches and batches == math.floor(batches) then
         return batches
     end
@@ -342,8 +432,13 @@ local function RefreshPurchaseDetails(dialog)
     local color = ITEM_QUALITY_COLORS[offer.quality or 1]
     dialog.itemName:SetText((color and color.hex or "") .. offer.name .. "|r"
         .. (order.count > 1 and (" ×" .. order.count) or ""))
-    dialog.price:SetText(batches and E:OfferPrice(order)
-        or Text("Enter a number from 1 to %d.", "Введи число от 1 до %d."):format(dialog.maxBatches))
+    local price = batches and E:OfferPrice(order)
+    if not price then
+        local maxQuantity = dialog.maxBatches * offer.count
+        price = offer.count == 1 and Text("Enter a quantity from 1 to %d.", "Введи количество от 1 до %d."):format(maxQuantity)
+            or Text("Enter a multiple of %d, up to %d.", "Введи число, кратное %d, до %d."):format(offer.count, maxQuantity)
+    end
+    dialog.price:SetText(price)
     dialog.action:SetEnabled(batches ~= nil)
     if dialog.maxBatches then
         dialog.less:SetEnabled(batches ~= 1)
@@ -366,6 +461,9 @@ function E:RequestPurchase(offer, action)
         self.purchaseDialog:Raise()
         return
     end
+    if self.purchaseQueue and self.purchaseQueue.bulk then
+        return PurchaseMessage(self, BulkProgress(self.purchaseQueue.bulk))
+    end
     local pickup = action == "pickup" and not offer.buyback
     if action ~= "quantity" and CanBuyImmediately(self, offer) then
         if not pickup and self.interaction and (self.purchaseActive or self.purchaseQueue) and self:CanInteract() then
@@ -386,8 +484,7 @@ function E:RequestPurchase(offer, action)
     if not allowed then return PurchaseMessage(self, reason) end
     local maxBatches
     if action == "quantity" and not offer.buyback then
-        maxBatches = AffordableBatches(offer)
-        if maxBatches == 0 then return end
+        maxBatches = AffordableBatches(offer, PurchaseBatchLimit(offer))
         if not maxBatches or maxBatches < 1 then
             return PurchaseMessage(self, Text("No quantity available to buy.", "Нет доступного количества для покупки."))
         end
@@ -404,9 +501,8 @@ function E:RequestPurchase(offer, action)
     dialog:SetHeight(maxBatches and 150 or 120)
     dialog.quantityRow:SetShown(maxBatches ~= nil)
     if maxBatches then
-        dialog.quantityLabel:SetText(offer.count == 1 and Text("Quantity", "Количество")
-            or Text("Batches of %d", "Порции по %d"):format(offer.count))
-        dialog.amount:SetText("1")
+        dialog.quantityLabel:SetText(Text("Quantity", "Количество"))
+        dialog.amount:SetText(tostring(offer.count))
     end
     RefreshPurchaseDetails(dialog)
     dialog:Show()
@@ -500,11 +596,12 @@ function E:CreatePurchasePopup()
     dialog.amount = amount
     local function Step(delta)
         local value = tonumber(amount:GetText())
-        local nextValue = value and math.floor(value) + delta or 1
-        amount:SetText(tostring(math.max(1, math.min(dialog.maxBatches, nextValue))))
+        local count = dialog.item.count
+        local nextBatch = value and math.floor(value / count) + delta or 1
+        amount:SetText(tostring(math.max(1, math.min(dialog.maxBatches, nextBatch)) * count))
     end
     dialog.maxButton = W:Button(quantityRow, Text("Max", "Макс."), function()
-        amount:SetText(tostring(dialog.maxBatches))
+        amount:SetText(tostring(dialog.maxBatches * dialog.item.count))
     end)
     dialog.maxButton:SetSize(54, 24)
     dialog.maxButton:SetPoint("RIGHT")
